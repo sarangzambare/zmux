@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Mock `aws` CLI for zmux e2e tests. Emulates just enough of EC2/SSM/STS.
+
+State lives in $ZMUX_MOCK_STATE (json). Set ZMUX_MOCK_LOG to record calls.
+"""
+import json, os, sys
+
+STATE_FILE = os.environ["ZMUX_MOCK_STATE"]
+
+
+def load():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"instances": {}, "keypairs": {}, "sgs": {}, "seq": 0}
+
+
+def save(st):
+    with open(STATE_FILE, "w") as f:
+        json.dump(st, f, indent=2)
+
+
+def out(obj):
+    print(json.dumps(obj))
+    sys.exit(0)
+
+
+def err(msg, code=254):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def getopt(args, flag):
+    if flag in args:
+        return args[args.index(flag) + 1]
+    return None
+
+
+def getopt_multi(args, flag):
+    """All values following flag until the next --option."""
+    if flag not in args:
+        return []
+    vals = []
+    for a in args[args.index(flag) + 1:]:
+        if a.startswith("--"):
+            break
+        vals.append(a)
+    return vals
+
+
+def inst_json(inst):
+    d = {
+        "InstanceId": inst["id"],
+        "InstanceType": inst["type"],
+        "State": {"Name": inst["state"]},
+        "LaunchTime": "2026-07-30T00:00:00Z",
+        "Tags": [{"Key": k, "Value": v} for k, v in inst["tags"].items()],
+    }
+    if inst["state"] == "running":
+        d["PublicIpAddress"] = "127.0.0.1"
+    return d
+
+
+def main():
+    args = sys.argv[1:]
+    if os.environ.get("ZMUX_MOCK_LOG"):
+        with open(os.environ["ZMUX_MOCK_LOG"], "a") as f:
+            f.write(" ".join(args) + "\n")
+    # strip global opts
+    clean = []
+    skip = False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+            continue
+        if a in ("--region", "--output"):
+            skip = True
+            continue
+        clean.append(a)
+    args = clean
+    if not args:
+        err("no args")
+    svc, op = args[0], args[1] if len(args) > 1 else ""
+    st = load()
+
+    if svc == "configure" and op == "get":
+        print("")  # no region configured
+        sys.exit(0)
+    if svc == "--version":
+        print("aws-cli/2.0-mock")
+        sys.exit(0)
+    if svc == "sts":
+        out({"Account": "000000000000", "Arn": "arn:aws:iam::000000000000:user/mock"})
+    if svc == "ssm" and op == "get-parameter":
+        name = getopt(args, "--name")
+        out({"Parameter": {"Value": "ami-mock12345", "Name": name}})
+
+    if svc == "ec2":
+        if op == "describe-key-pairs":
+            name = getopt(args, "--key-names")
+            if name in st["keypairs"]:
+                out({"KeyPairs": [{"KeyName": name}]})
+            err("An error occurred (InvalidKeyPair.NotFound) when calling the "
+                "DescribeKeyPairs operation: The key pair '%s' does not exist" % name)
+        if op == "create-key-pair":
+            name = getopt(args, "--key-name")
+            st["keypairs"][name] = True
+            save(st)
+            out({"KeyName": name, "KeyMaterial":
+                 "-----BEGIN OPENSSH PRIVATE KEY-----\nMOCK\n-----END OPENSSH PRIVATE KEY-----\n"})
+        if op == "delete-key-pair":
+            st["keypairs"].pop(getopt(args, "--key-name"), None)
+            save(st)
+            out({})
+        if op == "describe-vpcs":
+            out({"Vpcs": [{"VpcId": "vpc-mock", "IsDefault": True}]})
+        if op == "describe-security-groups":
+            groups = [{"GroupId": g, "GroupName": n} for n, g in st["sgs"].items()]
+            out({"SecurityGroups": groups})
+        if op == "create-security-group":
+            name = getopt(args, "--group-name")
+            gid = "sg-mock%d" % len(st["sgs"])
+            st["sgs"][name] = gid
+            save(st)
+            out({"GroupId": gid})
+        if op == "authorize-security-group-ingress":
+            cidr = getopt(args, "--cidr")
+            rules = st.setdefault("rules", [])
+            if cidr in rules:
+                err("An error occurred (InvalidPermission.Duplicate) when calling "
+                    "the AuthorizeSecurityGroupIngress operation: already exists")
+            rules.append(cidr)
+            save(st)
+            out({"Return": True})
+        if op == "run-instances":
+            st["seq"] += 1
+            iid = "i-mock%04d" % st["seq"]
+            tags = {}
+            for spec in getopt_multi(args, "--tag-specifications"):
+                for m in spec.split("Tags=[")[1].rstrip("]").split("},{"):
+                    m = m.strip("{}")
+                    parts = dict(kv.split("=", 1) for kv in m.split(","))
+                    tags[parts["Key"]] = parts["Value"]
+            st["instances"][iid] = {
+                "id": iid, "type": getopt(args, "--instance-type"),
+                "state": "running", "tags": tags,
+            }
+            save(st)
+            out({"Instances": [{"InstanceId": iid}]})
+        if op == "describe-instances":
+            insts = list(st["instances"].values())
+            ids = getopt_multi(args, "--instance-ids")
+            if ids:
+                insts = [i for i in insts if i["id"] in ids]
+            for f in getopt_multi(args, "--filters"):
+                parts = dict(kv.split("=", 1) for kv in f.split(",", 1))
+                name, values = parts["Name"], parts["Values"].split(",")
+                if name.startswith("tag:"):
+                    key = name[4:]
+                    insts = [i for i in insts if i["tags"].get(key) in values]
+                elif name == "instance-state-name":
+                    insts = [i for i in insts if i["state"] in values]
+            out({"Reservations": [{"Instances": [inst_json(i) for i in insts]}]}
+                if insts else {"Reservations": []})
+        if op in ("terminate-instances", "stop-instances", "start-instances"):
+            new_state = {"terminate-instances": "terminated",
+                         "stop-instances": "stopped",
+                         "start-instances": "running"}[op]
+            for iid in getopt_multi(args, "--instance-ids"):
+                if iid in st["instances"]:
+                    if new_state == "terminated":
+                        del st["instances"][iid]
+                    else:
+                        st["instances"][iid]["state"] = new_state
+            save(st)
+            out({})
+
+    err("mock aws: unhandled: %s" % " ".join(args))
+
+
+if __name__ == "__main__":
+    main()

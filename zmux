@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""zmux — tmux-style sessions that live in your own AWS account.
+
+Every `zmux new -s NAME` launches a fresh EC2 sandbox in your AWS account,
+runs tmux on it, and drops you into the session over SSH. Detach with the
+normal tmux binding (Ctrl-b d) and the session keeps running in the cloud;
+`zmux attach -t NAME` from any machine with the key picks it right back up.
+
+Zero Python dependencies: talks to AWS via the `aws` CLI (v2).
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+ZMUX_DIR = os.path.expanduser(os.environ.get("ZMUX_DIR", "~/.zmux"))
+STATE_FILE = os.path.join(ZMUX_DIR, "state.json")
+KEYS_DIR = os.path.join(ZMUX_DIR, "keys")
+SG_NAME = "zmux"
+TAG_SESSION = "zmux:session"
+TAG_MANAGED = "zmux:managed"
+DEFAULT_TYPE = "t3.micro"
+DEFAULT_USER = "ec2-user"
+LIVE_STATES = ["pending", "running", "stopping", "stopped"]
+
+USER_DATA = """#!/bin/bash
+set -x
+(dnf install -y tmux git || yum install -y tmux git) || true
+touch /var/lib/cloud/zmux-ready
+"""
+
+
+class ZmuxError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- state/config
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(ZMUX_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp, STATE_FILE)
+
+
+def resolve_region(cli_region=None):
+    if cli_region:
+        return cli_region
+    if os.environ.get("ZMUX_REGION"):
+        return os.environ["ZMUX_REGION"]
+    try:
+        out = subprocess.run(
+            ["aws", "configure", "get", "region"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout.strip()
+        if out:
+            return out
+    except Exception:
+        pass
+    saved = load_state().get("region")
+    if saved:
+        return saved
+    return "us-east-1"
+
+
+# ------------------------------------------------------------------ aws helper
+
+def aws(args, region, parse=True, check=True):
+    cmd = ["aws", "--region", region, "--output", "json"] + args
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 and check:
+        err = proc.stderr.strip()
+        if "UnauthorizedOperation" in err or "AccessDenied" in err:
+            raise ZmuxError(
+                "AWS denied the request:\n  " + err + "\n\n"
+                "Your credentials are missing EC2 permissions. Attach the policy in\n"
+                "iam-policy.json (shipped next to zmux) to your IAM user/role:\n"
+                "  aws iam put-user-policy --user-name <you> --policy-name zmux \\\n"
+                "    --policy-document file://iam-policy.json"
+            )
+        raise ZmuxError("aws %s failed:\n%s" % (args[0], err))
+    if not parse or not proc.stdout.strip():
+        return None
+    return json.loads(proc.stdout)
+
+
+# ------------------------------------------------------------- infra plumbing
+
+def my_public_ip():
+    for url in ("https://checkip.amazonaws.com", "https://api.ipify.org"):
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                ip = r.read().decode().strip()
+            if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+                return ip
+        except Exception:
+            continue
+    return None
+
+
+def key_path(region):
+    return os.path.join(KEYS_DIR, "zmux-%s.pem" % region)
+
+
+def ensure_key(region):
+    """Ensure an EC2 key pair named zmux-<region> exists and we hold the .pem."""
+    path = key_path(region)
+    name = "zmux-%s" % region
+    have_remote = False
+    try:
+        aws(["ec2", "describe-key-pairs", "--key-names", name], region)
+        have_remote = True
+    except ZmuxError as e:
+        if "InvalidKeyPair.NotFound" not in str(e) and "does not exist" not in str(e):
+            if "UnauthorizedOperation" in str(e) or "missing EC2 permissions" in str(e):
+                raise
+    if have_remote and os.path.exists(path):
+        return name, path
+    if have_remote and not os.path.exists(path):
+        print("zmux: key pair %s exists in AWS but the local .pem is missing; recreating it" % name)
+        aws(["ec2", "delete-key-pair", "--key-name", name], region, parse=False)
+    out = aws(["ec2", "create-key-pair", "--key-name", name,
+               "--key-type", "ed25519", "--key-format", "pem"], region)
+    os.makedirs(KEYS_DIR, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(out["KeyMaterial"])
+    return name, path
+
+
+def default_vpc(region):
+    out = aws(["ec2", "describe-vpcs", "--filters", "Name=is-default,Values=true"], region)
+    vpcs = out.get("Vpcs", [])
+    if not vpcs:
+        raise ZmuxError(
+            "No default VPC in %s. Create one with:\n"
+            "  aws ec2 create-default-vpc --region %s" % (region, region))
+    return vpcs[0]["VpcId"]
+
+
+def ensure_security_group(region):
+    """Ensure the zmux SG exists and allows SSH from the current public IP."""
+    out = aws(["ec2", "describe-security-groups",
+               "--filters", "Name=group-name,Values=%s" % SG_NAME], region)
+    groups = out.get("SecurityGroups", [])
+    if groups:
+        sg_id = groups[0]["GroupId"]
+    else:
+        vpc = default_vpc(region)
+        out = aws(["ec2", "create-security-group", "--group-name", SG_NAME,
+                   "--description", "zmux sandboxes: SSH access",
+                   "--vpc-id", vpc], region)
+        sg_id = out["GroupId"]
+    ip = my_public_ip()
+    if ip is None:
+        raise ZmuxError("Could not determine your public IP (needed to open SSH). "
+                        "Check your internet connection.")
+    try:
+        aws(["ec2", "authorize-security-group-ingress", "--group-id", sg_id,
+             "--protocol", "tcp", "--port", "22", "--cidr", "%s/32" % ip],
+            region, parse=False)
+    except ZmuxError as e:
+        if "InvalidPermission.Duplicate" not in str(e):
+            raise
+    return sg_id
+
+
+def instance_arch(instance_type):
+    """arm64 for Graviton families (t4g, m7g, c7gd, ...), else x86_64."""
+    family = instance_type.split(".")[0]
+    m = re.match(r"^([a-z]+)(\d+)([a-z-]*)$", family)
+    if m and "g" in m.group(3):
+        return "arm64"
+    return "x86_64"
+
+
+def latest_ami(region, arch):
+    param = ("/aws/service/ami-amazon-linux-latest/"
+             "al2023-ami-kernel-default-%s" % arch)
+    out = aws(["ssm", "get-parameter", "--name", param], region)
+    return out["Parameter"]["Value"]
+
+
+# ------------------------------------------------------------ session lookup
+
+def find_sessions(region, name=None):
+    filters = ["Name=tag:%s,Values=true" % TAG_MANAGED,
+               "Name=instance-state-name,Values=%s" % ",".join(LIVE_STATES)]
+    if name:
+        filters.insert(0, "Name=tag:%s,Values=%s" % (TAG_SESSION, name))
+    out = aws(["ec2", "describe-instances", "--filters"] + filters, region)
+    sessions = []
+    for res in out.get("Reservations", []):
+        for inst in res.get("Instances", []):
+            tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+            sessions.append({
+                "name": tags.get(TAG_SESSION, "?"),
+                "id": inst["InstanceId"],
+                "state": inst["State"]["Name"],
+                "type": inst["InstanceType"],
+                "ip": inst.get("PublicIpAddress", ""),
+                "launched": inst.get("LaunchTime", ""),
+            })
+    sessions.sort(key=lambda s: s["name"])
+    return sessions
+
+
+def get_session(region, name):
+    found = find_sessions(region, name)
+    if not found:
+        raise ZmuxError("no session: %s (in region %s)" % (name, region))
+    return found[0]
+
+
+# ----------------------------------------------------------------- ssh layer
+
+def ssh_base(region, batch=False):
+    args = ["ssh", "-i", key_path(region),
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "UserKnownHostsFile=%s" % os.path.join(ZMUX_DIR, "known_hosts"),
+            "-o", "IdentitiesOnly=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=6",
+            "-o", "LogLevel=ERROR"]
+    if batch:
+        args += ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6"]
+    return args
+
+
+def wait_for_ssh(region, ip, timeout=300):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        proc = subprocess.run(
+            ssh_base(region, batch=True) + ["%s@%s" % (DEFAULT_USER, ip), "true"],
+            capture_output=True, text=True)
+        if proc.returncode == 0:
+            return
+        time.sleep(4)
+    raise ZmuxError("timed out waiting for SSH on %s" % ip)
+
+
+def remote_run(region, ip, command, capture=False):
+    proc = subprocess.run(
+        ssh_base(region, batch=True) + ["%s@%s" % (DEFAULT_USER, ip), command],
+        capture_output=capture, text=True)
+    return proc
+
+
+def ensure_tmux(region, ip):
+    """user-data may still be running right after boot — make sure tmux exists."""
+    check = "command -v tmux >/dev/null 2>&1 || sudo dnf install -y -q tmux >/dev/null 2>&1 || sudo yum install -y -q tmux >/dev/null 2>&1; command -v tmux"
+    for _ in range(20):
+        proc = remote_run(region, ip, check, capture=True)
+        if proc.returncode == 0:
+            return
+        time.sleep(3)
+    raise ZmuxError("could not install tmux on the sandbox")
+
+
+def exec_attach(region, ip, name):
+    """Replace this process with an interactive ssh running tmux."""
+    inner = "tmux new-session -A -s %s" % shlex.quote(name)
+    argv = ssh_base(region) + ["-t", "%s@%s" % (DEFAULT_USER, ip), inner]
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ZmuxError("not a terminal — attach requires an interactive TTY\n"
+                        "(session is up: `zmux run -t %s -- <cmd>` works non-interactively)" % name)
+    os.execvp(argv[0], argv)
+
+
+def wait_running(region, instance_id, timeout=300):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        out = aws(["ec2", "describe-instances", "--instance-ids", instance_id], region)
+        inst = out["Reservations"][0]["Instances"][0]
+        state = inst["State"]["Name"]
+        if state == "running" and inst.get("PublicIpAddress"):
+            return inst["PublicIpAddress"]
+        if state in ("terminated", "shutting-down"):
+            raise ZmuxError("instance %s went to state %s" % (instance_id, state))
+        time.sleep(4)
+    raise ZmuxError("timed out waiting for instance %s to run" % instance_id)
+
+
+# ------------------------------------------------------------------- commands
+
+def remember_session(name, instance_id, region):
+    state = load_state()
+    state.setdefault("sessions", {})[name] = {
+        "instance_id": instance_id, "region": region}
+    state["region"] = region
+    save_state(state)
+
+
+def forget_session(name):
+    state = load_state()
+    if name in state.get("sessions", {}):
+        del state["sessions"][name]
+        save_state(state)
+
+
+def session_region(name, cli_region):
+    """Prefer the region a session was created in, from local state."""
+    if cli_region:
+        return cli_region
+    rec = load_state().get("sessions", {}).get(name)
+    if rec:
+        return rec["region"]
+    return resolve_region()
+
+
+def cmd_new(args):
+    name = args.session
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        raise ZmuxError("session names may only contain letters, digits, . _ -")
+    region = resolve_region(args.region)
+    existing = find_sessions(region, name)
+    if existing:
+        if args.attach_if_exists:
+            return cmd_attach(argparse.Namespace(session=name, region=region))
+        raise ZmuxError("duplicate session: %s (use `zmux new -A -s %s` to attach, "
+                        "like tmux's new -A)" % (name, name))
+
+    print("zmux: preparing infrastructure in %s ..." % region)
+    key_name, _ = ensure_key(region)
+    sg_id = ensure_security_group(region)
+    arch = instance_arch(args.type)
+    ami = latest_ami(region, arch)
+
+    print("zmux: launching sandbox (%s, %s) ..." % (args.type, ami))
+    tag_spec = (
+        "ResourceType=instance,Tags=["
+        "{Key=Name,Value=zmux-%s},"
+        "{Key=%s,Value=%s},"
+        "{Key=%s,Value=true}]" % (name, TAG_SESSION, name, TAG_MANAGED)
+    )
+    run_args = ["ec2", "run-instances",
+                "--image-id", ami,
+                "--instance-type", args.type,
+                "--key-name", key_name,
+                "--security-group-ids", sg_id,
+                "--associate-public-ip-address",
+                "--user-data", USER_DATA,
+                "--tag-specifications", tag_spec,
+                "--count", "1"]
+    if args.disk:
+        run_args += ["--block-device-mappings",
+                     json.dumps([{"DeviceName": "/dev/xvda",
+                                  "Ebs": {"VolumeSize": args.disk,
+                                          "VolumeType": "gp3",
+                                          "DeleteOnTermination": True}}])]
+    out = aws(run_args, region)
+    instance_id = out["Instances"][0]["InstanceId"]
+    remember_session(name, instance_id, region)
+
+    print("zmux: %s launched, waiting for it to boot ..." % instance_id)
+    ip = wait_running(region, instance_id)
+    print("zmux: instance running at %s, waiting for SSH ..." % ip)
+    wait_for_ssh(region, ip)
+    ensure_tmux(region, ip)
+    print("zmux: attaching (detach with Ctrl-b d — the session keeps running in AWS)")
+    if args.detached:
+        remote_run(region, ip,
+                   "tmux has-session -t %s 2>/dev/null || tmux new-session -d -s %s"
+                   % (shlex.quote(name), shlex.quote(name)))
+        print("zmux: session %s created (detached). `zmux attach -t %s` when ready." % (name, name))
+        return
+    exec_attach(region, ip, name)
+
+
+def cmd_attach(args):
+    name = args.session
+    region = session_region(name, args.region)
+    sess = get_session(region, name)
+    if sess["state"] == "stopped":
+        print("zmux: sandbox is stopped; starting it ...")
+        aws(["ec2", "start-instances", "--instance-ids", sess["id"]], region)
+        ip = wait_running(region, sess["id"])
+    elif sess["state"] in ("pending", "stopping"):
+        ip = wait_running(region, sess["id"])
+    else:
+        ip = sess["ip"]
+    ensure_security_group(region)  # re-authorize SSH in case our IP changed
+    wait_for_ssh(region, ip, timeout=120)
+    ensure_tmux(region, ip)
+    exec_attach(region, ip, name)
+
+
+def cmd_ls(args):
+    region = resolve_region(args.region)
+    sessions = find_sessions(region)
+    if not sessions:
+        print("no sessions in %s" % region)
+        return
+    fmt = "%-20s %-12s %-12s %-16s %s"
+    print(fmt % ("SESSION", "STATE", "TYPE", "PUBLIC IP", "INSTANCE"))
+    for s in sessions:
+        print(fmt % (s["name"], s["state"], s["type"], s["ip"] or "-", s["id"]))
+
+
+def cmd_kill(args):
+    name = args.session
+    region = session_region(name, args.region)
+    sess = get_session(region, name)
+    aws(["ec2", "terminate-instances", "--instance-ids", sess["id"]], region)
+    forget_session(name)
+    print("zmux: killed session %s (terminated %s)" % (name, sess["id"]))
+
+
+def cmd_kill_server(args):
+    region = resolve_region(args.region)
+    sessions = find_sessions(region)
+    if not sessions:
+        print("no sessions in %s" % region)
+        return
+    ids = [s["id"] for s in sessions]
+    aws(["ec2", "terminate-instances", "--instance-ids"] + ids, region)
+    for s in sessions:
+        forget_session(s["name"])
+    print("zmux: terminated %d sandbox(es): %s"
+          % (len(ids), ", ".join(s["name"] for s in sessions)))
+
+
+def cmd_stop(args):
+    name = args.session
+    region = session_region(name, args.region)
+    sess = get_session(region, name)
+    aws(["ec2", "stop-instances", "--instance-ids", sess["id"]], region)
+    print("zmux: stopping %s (disk persists; running programs and the tmux "
+          "session do not survive a stop)" % name)
+
+
+def cmd_run(args):
+    name = args.session
+    region = session_region(name, args.region)
+    sess = get_session(region, name)
+    if sess["state"] != "running":
+        raise ZmuxError("session %s is %s, not running" % (name, sess["state"]))
+    command = " ".join(args.cmd)
+    if not command:
+        raise ZmuxError("no command given, e.g.: zmux run -t %s -- uname -a" % name)
+    proc = subprocess.run(
+        ssh_base(region, batch=True) + ["%s@%s" % (DEFAULT_USER, sess["ip"]), command])
+    sys.exit(proc.returncode)
+
+
+def cmd_send_keys(args):
+    name = args.session
+    region = session_region(name, args.region)
+    sess = get_session(region, name)
+    keys = " ".join(shlex.quote(k) for k in args.keys)
+    inner = "tmux send-keys -t %s %s" % (shlex.quote(name), keys)
+    proc = remote_run(region, sess["ip"], inner)
+    sys.exit(proc.returncode)
+
+
+def cmd_ip(args):
+    name = args.session
+    region = session_region(name, args.region)
+    sess = get_session(region, name)
+    print(sess["ip"] or "(no public ip — state: %s)" % sess["state"])
+
+
+def cmd_ssh(args):
+    name = args.session
+    region = session_region(name, args.region)
+    sess = get_session(region, name)
+    ensure_security_group(region)
+    argv = ssh_base(region) + ["-t", "%s@%s" % (DEFAULT_USER, sess["ip"])]
+    os.execvp(argv[0], argv)
+
+
+def cmd_doctor(args):
+    region = resolve_region(args.region)
+    ok = True
+
+    def check(label, fn, hint=""):
+        nonlocal ok
+        try:
+            detail = fn()
+            print("  ✓ %s%s" % (label, (" — " + detail) if detail else ""))
+        except Exception as e:
+            ok = False
+            msg = str(e).strip().split("\n")[0]
+            print("  ✗ %s — %s" % (label, msg))
+            if hint:
+                print("      fix: %s" % hint)
+
+    print("zmux doctor (region: %s)" % region)
+    check("aws cli installed",
+          lambda: subprocess.run(["aws", "--version"], capture_output=True,
+                                 text=True, check=True).stdout.strip() or "",
+          "install from https://aws.amazon.com/cli/")
+    check("ssh installed",
+          lambda: shutil.which("ssh") or (_ for _ in ()).throw(RuntimeError("not found")))
+
+    def creds():
+        out = aws(["sts", "get-caller-identity"], region)
+        return out["Arn"]
+    check("aws credentials", creds, "aws configure")
+
+    def ec2_perm():
+        aws(["ec2", "describe-instances", "--max-items", "1"], region)
+        return "ec2:Describe* allowed"
+    check("ec2 permissions", ec2_perm,
+          "attach iam-policy.json to your IAM user (see README)")
+
+    def ssm_perm():
+        latest_ami(region, "x86_64")
+        return "AMI lookup works"
+    check("ami lookup (ssm)", ssm_perm,
+          "iam-policy.json includes the needed ssm:GetParameter grant")
+
+    def netcheck():
+        ip = my_public_ip()
+        if not ip:
+            raise RuntimeError("could not reach checkip.amazonaws.com")
+        return "public ip %s" % ip
+    check("public ip detection", netcheck)
+
+    key = key_path(region)
+    print("  %s local key %s" % ("✓" if os.path.exists(key) else "·", key)
+          + ("" if os.path.exists(key) else " (will be created on first `zmux new`)"))
+    sys.exit(0 if ok else 1)
+
+
+# ----------------------------------------------------------------------- main
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="zmux",
+        description="tmux-style sessions running in cloud sandboxes on your own AWS.",
+        epilog="detach from an attached session with the usual tmux binding: Ctrl-b d")
+    p.add_argument("--region", help="AWS region (default: aws config, else us-east-1)")
+    sub = p.add_subparsers(dest="command")
+
+    def add(name, fn, aliases=(), **kw):
+        sp = sub.add_parser(name, aliases=list(aliases), **kw)
+        sp.set_defaults(fn=fn)
+        sp.add_argument("--region", help=argparse.SUPPRESS)
+        return sp
+
+    sp = add("new", cmd_new, aliases=["new-session"],
+             help="create a new cloud session and attach to it")
+    sp.add_argument("-s", "--session", required=True, metavar="NAME")
+    sp.add_argument("-A", dest="attach_if_exists", action="store_true",
+                    help="attach if the session already exists (like tmux new -A)")
+    sp.add_argument("-d", dest="detached", action="store_true",
+                    help="create without attaching")
+    sp.add_argument("--type", default=os.environ.get("ZMUX_INSTANCE_TYPE", DEFAULT_TYPE),
+                    help="EC2 instance type (default: %(default)s)")
+    sp.add_argument("--disk", type=int, default=None, metavar="GB",
+                    help="root volume size in GB (default: AMI default)")
+
+    sp = add("attach", cmd_attach, aliases=["a", "attach-session"],
+             help="attach to a session (starts the sandbox if stopped)")
+    sp.add_argument("-t", "--session", required=True, metavar="NAME")
+
+    add("ls", cmd_ls, aliases=["list-sessions"], help="list sessions")
+
+    sp = add("kill-session", cmd_kill, help="kill a session (terminates its sandbox)")
+    sp.add_argument("-t", "--session", required=True, metavar="NAME")
+
+    add("kill-server", cmd_kill_server,
+        help="kill ALL zmux sessions in the region (terminates every sandbox)")
+
+    sp = add("stop", cmd_stop, help="stop a sandbox to save cost (disk persists)")
+    sp.add_argument("-t", "--session", required=True, metavar="NAME")
+
+    sp = add("run", cmd_run, help="run a one-off command on a session's sandbox")
+    sp.add_argument("-t", "--session", required=True, metavar="NAME")
+    sp.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- CMD")
+
+    sp = add("send-keys", cmd_send_keys,
+             help="send keys into the session's tmux window (tmux send-keys)")
+    sp.add_argument("-t", "--session", required=True, metavar="NAME")
+    sp.add_argument("keys", nargs="+", metavar="KEYS",
+                    help="e.g.: zmux send-keys -t dev 'htop' Enter")
+
+    sp = add("ssh", cmd_ssh, help="raw shell on the sandbox (outside tmux)")
+    sp.add_argument("-t", "--session", required=True, metavar="NAME")
+
+    sp = add("ip", cmd_ip, help="print a session's public IP")
+    sp.add_argument("-t", "--session", required=True, metavar="NAME")
+
+    add("doctor", cmd_doctor, help="check aws/ssh/permission prerequisites")
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if not getattr(args, "command", None):
+        parser.print_help()
+        sys.exit(0)
+    if getattr(args, "cmd", None) and args.cmd[0] == "--":
+        args.cmd = args.cmd[1:]
+    try:
+        args.fn(args)
+    except ZmuxError as e:
+        print("zmux: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nzmux: interrupted", file=sys.stderr)
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
